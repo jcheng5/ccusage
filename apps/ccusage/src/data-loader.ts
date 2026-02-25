@@ -516,18 +516,21 @@ function extractUniqueModels<T>(
 }
 
 /**
- * Create a unique identifier for deduplication using message ID and request ID
+ * Create a unique identifier for deduplication using message ID and request ID.
+ * Falls back to message ID alone when request ID is absent (e.g. Bedrock entries),
+ * since Claude Code logs multiple JSONL entries per streaming response with the
+ * same message ID but without request IDs.
  */
 export function createUniqueHash(data: UsageData): string | null {
 	const messageId = data.message.id;
 	const requestId = data.requestId;
 
-	if (messageId == null || requestId == null) {
+	if (messageId == null) {
 		return null;
 	}
 
-	// Create a hash using simple concatenation
-	return `${messageId}:${requestId}`;
+	// Use both IDs when available, fall back to message ID alone
+	return requestId != null ? `${messageId}:${requestId}` : messageId;
 }
 
 /**
@@ -4273,7 +4276,7 @@ if (import.meta.vitest != null) {
 				expect(hash).toBeNull();
 			});
 
-			it('should return null when request id is missing', () => {
+			it('should fall back to message id alone when request id is missing', () => {
 				const data = {
 					timestamp: createISOTimestamp('2025-01-10T10:00:00Z'),
 					message: {
@@ -4286,7 +4289,7 @@ if (import.meta.vitest != null) {
 				};
 
 				const hash = createUniqueHash(data);
-				expect(hash).toBeNull();
+				expect(hash).toBe('msg_123');
 			});
 		});
 
@@ -4417,6 +4420,52 @@ if (import.meta.vitest != null) {
 				expect(data[0]?.date).toBe('2025-01-10');
 				expect(data[0]?.inputTokens).toBe(100);
 				expect(data[0]?.outputTokens).toBe(50);
+			});
+
+			it('should deduplicate Bedrock entries without requestId using messageId alone', async () => {
+				// Bedrock entries have message.id but no requestId.
+				// Claude Code logs multiple streaming events per response with the same message ID.
+				const sharedEntry = (ts: string, out: number): string =>
+					JSON.stringify({
+						timestamp: ts,
+						message: {
+							id: 'msg_bdrk_abc123',
+							usage: {
+								input_tokens: 10,
+								output_tokens: out,
+								cache_creation_input_tokens: 4000,
+								cache_read_input_tokens: 15000,
+							},
+						},
+						costUSD: 0.001,
+					});
+
+				await using fixture = await createFixture({
+					projects: {
+						project1: {
+							session1: {
+								'file1.jsonl': [
+									sharedEntry('2025-01-10T10:00:00Z', 50),
+									sharedEntry('2025-01-10T10:00:01Z', 100),
+									sharedEntry('2025-01-10T10:00:02Z', 150),
+								].join('\n'),
+							},
+						},
+					},
+				});
+
+				const data = await loadDailyUsageData({
+					claudePath: fixture.path,
+					mode: 'display',
+				});
+
+				// Should count only once despite 3 entries with the same message ID
+				expect(data).toHaveLength(1);
+				expect(data[0]?.date).toBe('2025-01-10');
+				expect(data[0]?.inputTokens).toBe(10);
+				expect(data[0]?.outputTokens).toBe(50);
+				expect(data[0]?.cacheCreationTokens).toBe(4000);
+				expect(data[0]?.cacheReadTokens).toBe(15000);
 			});
 
 			it('should process files in chronological order', async () => {
